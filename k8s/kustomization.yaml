@@ -1,0 +1,11 @@
+# The same manifests on both platforms: the comparison changes who runs the nodes, not the app.
+# ${VARS} come from `terraform output app_env`; `make deploy` substitutes them and fails on any missing one.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespaces.yaml
+  - nodepool.yaml
+  - app.yaml
+  - gateway.yaml
+  - dns.yaml
+  - tls.yaml

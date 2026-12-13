@@ -1,0 +1,38 @@
+# Node Auto-Provisioning (Karpenter provider for Azure): Spot first, On-Demand fallback.
+# Plain Karpenter v1 objects, the same API as #01 and #02 on AWS.
+# On AKS Standard this is documented. On AKS Automatic a user NodePool is not documented
+# yet: verified only by `make demo` (kubectl get nodeclaims), not claimed.
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: apps-spot
+spec:
+  weight: 100 # preferred over the default NodePool that NAP creates
+  template:
+    metadata:
+      labels:
+        workload: apps
+    spec:
+      nodeClassRef:
+        group: karpenter.azure.com
+        kind: AKSNodeClass
+        name: default
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"] # NAP picks Spot when both are allowed
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: karpenter.azure.com/sku-family
+          operator: In
+          values: ["D"]
+        - key: karpenter.azure.com/sku-cpu
+          operator: Lt
+          values: ["5"]
+  limits:
+    cpu: "16" # cost guard: at most 16 vCPU of application nodes
+    memory: 64Gi
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m

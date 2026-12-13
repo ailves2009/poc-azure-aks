@@ -1,0 +1,298 @@
+# Golden pipeline for poc-azure-aks.
+#
+# PR:      static (fmt, validate, tflint) + Checkov + guardrails/pytest/ruff
+#          -> plan per platform (OIDC, read-only identity) -> plan_facts.py (deterministic)
+#          -> AI plan review (Read only, no Azure, no write token) -> PR comment -> security gate
+# master:  plan per platform -> environment "production" (required reviewers) -> apply that exact plan
+#
+# Principle: deterministic tools decide, the model explains.
+#
+# Repository settings (from `terraform -chdir=terraform/bootstrap output github_settings`):
+#   vars:     AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_PLAN_CLIENT_ID, AZURE_APPLY_CLIENT_ID,
+#             SECURITY_REVIEWERS (comma-separated GitHub logins),
+#             PLATFORMS (optional JSON list, default ["nap","automatic"]: which workspaces CI owns)
+#   secrets:  TFVARS (terraform/platform/terraform.tfvars), BACKEND_HCL, ANTHROPIC_API_KEY
+#   environment "production" with required reviewers; ruleset on master requiring static, checkov,
+#   python and security-gate.
+
+name: ci
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false # never interrupt an apply
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        stack: [bootstrap, platform]
+    defaults:
+      run:
+        working-directory: terraform/${{ matrix.stack }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "~1.15"
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false
+      - run: terraform validate
+      - uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4
+      - run: tflint --init && tflint --format compact
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  checkov:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install checkov==3.4.4
+      # Every skip is inline in the .tf file, with its reason.
+      - run: checkov -d terraform --framework terraform --compact --quiet
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check . && ruff format --check .
+      - name: Guardrails (policy as code, Terraform + Kubernetes)
+        run: python policy/guardrails.py
+      - run: pytest -q
+      - name: Kubernetes manifests build
+        run: kubectl kustomize k8s > /dev/null
+
+  plan:
+    if: vars.AZURE_PLAN_CLIENT_ID != ''
+    needs: [static, checkov, python]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(vars.PLATFORMS || '["nap","automatic"]') }}
+    permissions:
+      contents: read
+      id-token: write # OIDC to Entra ID, no client secret
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }} # read-only identity, also on master
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_RESOURCE_PROVIDER_REGISTRATIONS: none # Reader cannot register providers
+    defaults:
+      run:
+        working-directory: terraform/platform
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "~1.15"
+          terraform_wrapper: false
+      - name: Inputs
+        env:
+          TFVARS: ${{ secrets.TFVARS }}
+          BACKEND_HCL: ${{ secrets.BACKEND_HCL }}
+        run: |
+          printf '%s\n' "$TFVARS" > terraform.tfvars
+          printf '%s\n' "$BACKEND_HCL" > backend.hcl
+      - run: terraform init -backend-config=backend.hcl
+      # Workspaces are created once by `make init` (the plan identity cannot write state).
+      - run: terraform workspace select ${{ matrix.platform }}
+      # The plan identity can read state but not lease it; apply takes the lock.
+      - run: terraform plan -lock=false -out=tfplan
+      - name: Facts
+        run: |
+          terraform show -json tfplan > ../../plan.json
+          cd ../..
+          python3 ci/plan_facts.py plan.json > facts.json
+          echo "${{ matrix.platform }}" > platform.txt
+          jq . facts.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plan-review-${{ matrix.platform }}
+          path: |
+            plan.json
+            facts.json
+            platform.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: tfplan-${{ matrix.platform }}
+          path: terraform/platform/tfplan
+
+  # Claude Code reads the plan artifacts and writes a review. No Azure access,
+  # no repository write access, no shell: Read is the only tool it gets.
+  ai-review:
+    if: github.event_name == 'pull_request'
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(vars.PLATFORMS || '["nap","automatic"]') }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: ci
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: plan-review-${{ matrix.platform }}
+          path: review
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Claude Code plan review (read-only)
+        working-directory: review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          npx --yes @anthropic-ai/claude-code@2.1.316 -p "$(cat ../ci/ai-review-prompt.md)" \
+            --model claude-sonnet-5-5 \
+            --allowedTools "Read" \
+            --disallowedTools "Bash" "Edit" "Write" "WebFetch" "WebSearch" \
+            --max-turns 10 \
+            --output-format text > ai-review.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ai-review-${{ matrix.platform }}
+          path: |
+            review/ai-review.md
+            review/facts.json
+
+  comment:
+    if: github.event_name == 'pull_request'
+    needs: ai-review
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(vars.PLATFORMS || '["nap","automatic"]') }}
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ai-review-${{ matrix.platform }}
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        with:
+          script: |
+            const fs = require('fs');
+            const platform = process.env.PLATFORM;
+            const marker = `<!-- ai-plan-review:${platform} -->`;
+            const body = `${marker}\n## AI plan review: \`${platform}\`\n\n${fs.readFileSync('ai-review.md', 'utf8')}\n\n` +
+              `_Generated by Claude Code from plan.json and facts.json. Advisory only: guardrails, ` +
+              `the security gate and the production approval decide._`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const prev = comments.find(c => c.body.startsWith(marker));
+            if (prev) await github.rest.issues.updateComment({ owner, repo, comment_id: prev.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            const facts = JSON.parse(fs.readFileSync('facts.json', 'utf8'));
+            if (facts.security.approval_required)
+              await github.rest.issues.addLabels({ owner, repo, issue_number, labels: ['security-review-required'] });
+
+  # Required status check. Passes when no plan needs approval, or when the "security-approved"
+  # label was added by someone in SECURITY_REVIEWERS who is not the PR author (four eyes).
+  # If plan did not run, this job is skipped and the required check stays missing: fail closed.
+  security-gate:
+    if: github.event_name == 'pull_request'
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      issues: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: plan-review-*
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          REVIEWERS: ${{ vars.SECURITY_REVIEWERS }}
+        with:
+          script: |
+            const fs = require('fs');
+            const dirs = fs.readdirSync('.').filter(d => d.startsWith('plan-review-'));
+            const reasons = dirs.flatMap(d => {
+              const f = JSON.parse(fs.readFileSync(`${d}/facts.json`, 'utf8'));
+              return f.security.approval_required ? f.security.reasons.map(r => `${d.slice(12)}: ${r}`) : [];
+            });
+            if (dirs.length === 0) return core.setFailed('No plan facts found.');
+            if (reasons.length === 0) return core.info('No security-relevant changes.');
+            core.info(reasons.join('\n'));
+            const reviewers = (process.env.REVIEWERS || '').split(',').map(s => s.trim()).filter(Boolean);
+            const { owner, repo } = context.repo;
+            const author = context.payload.pull_request.user.login;
+            const events = await github.paginate(github.rest.issues.listEvents,
+              { owner, repo, issue_number: context.issue.number });
+            const ok = events.some(e => e.event === 'labeled' && e.label?.name === 'security-approved'
+              && reviewers.includes(e.actor.login) && e.actor.login !== author);
+            if (!ok) core.setFailed('Security approval required: a member of SECURITY_REVIEWERS ' +
+              '(not the author) must add the "security-approved" label. Reasons are in the AI plan review.');
+
+  apply:
+    if: github.event_name == 'push'
+    needs: plan
+    runs-on: ubuntu-latest
+    environment: production # required reviewers; the only subject the apply identity trusts
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        platform: ${{ fromJSON(vars.PLATFORMS || '["nap","automatic"]') }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_RESOURCE_PROVIDER_REGISTRATIONS: none
+    defaults:
+      run:
+        working-directory: terraform/platform
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "~1.15"
+      - name: Inputs
+        env:
+          TFVARS: ${{ secrets.TFVARS }}
+          BACKEND_HCL: ${{ secrets.BACKEND_HCL }}
+        run: |
+          printf '%s\n' "$TFVARS" > terraform.tfvars
+          printf '%s\n' "$BACKEND_HCL" > backend.hcl
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tfplan-${{ matrix.platform }}
+          path: terraform/platform
+      - run: terraform init -backend-config=backend.hcl
+      - run: terraform workspace select ${{ matrix.platform }}
+      # Applies exactly the plan that was produced on this commit; a stale plan fails here.
+      - run: terraform apply tfplan

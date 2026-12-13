@@ -1,0 +1,8 @@
+# Helm values for cert-manager (version pinned in the Makefile).
+crds:
+  enabled: true
+config:
+  apiVersion: controller.config.cert-manager.io/v1alpha1
+  kind: ControllerConfiguration
+  gatewayAPI:
+    enabled: true

@@ -1,0 +1,9 @@
+# Copy to terraform.tfvars (git-ignored). Real IDs never go to git.
+
+subscription_id = "00000000-0000-0000-0000-000000000000"
+dns_zone_name   = "aks.example.com"
+github_repo     = "ailves2009/poc-azure-aks"
+owner           = "your-name"
+
+monthly_budget_usd = 50
+# alert_email      = "you@example.com"

@@ -1,0 +1,64 @@
+# Ingress with the Kubernetes Gateway API through AKS app routing (Istio-based, managed by Azure).
+# Managed NGINX in app routing is out of support since November 2026, so it is not used.
+# TLS: Istio gateways accept TLS 1.2+ by default; cert-manager issues the certificate (tls.yaml).
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web
+  namespace: web
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+spec:
+  gatewayClassName: approuting-istio
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      hostname: ${APP_HOSTNAME}
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https
+      port: 443
+      protocol: HTTPS
+      hostname: ${APP_HOSTNAME}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: web-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+# Port 80 only redirects. (The ACME challenge route cert-manager adds is an exact path and wins.)
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web-redirect
+  namespace: web
+spec:
+  parentRefs:
+    - name: web
+      sectionName: http
+  hostnames: ["${APP_HOSTNAME}"]
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: web
+spec:
+  parentRefs:
+    - name: web
+      sectionName: https
+  hostnames: ["${APP_HOSTNAME}"]
+  rules:
+    - backendRefs:
+        - name: web
+          port: 80

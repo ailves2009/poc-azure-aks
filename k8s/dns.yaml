@@ -1,0 +1,27 @@
+# Managed external-dns (app routing operator) publishes the Gateway hostname to Azure DNS.
+# Workload Identity: this service account is the only subject the federated credential
+# in terraform/platform/identity.tf trusts. No secret, no key.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: external-dns
+  namespace: dns
+  annotations:
+    azure.workload.identity/client-id: ${EXTERNAL_DNS_CLIENT_ID}
+  labels:
+    azure.workload.identity/use: "true"
+---
+apiVersion: approuting.kubernetes.azure.com/v1alpha1
+kind: ClusterExternalDNS
+metadata:
+  name: demo-dns
+spec:
+  resourceName: demo-dns
+  resourceNamespace: dns
+  dnsZoneResourceIDs:
+    - ${DNS_ZONE_ID}
+  resourceTypes:
+    - gateway
+  identity:
+    type: workloadIdentity
+    serviceAccount: external-dns

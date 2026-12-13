@@ -1,0 +1,6 @@
+# Copy to backend.hcl (git-ignored): `terraform -chdir=terraform/bootstrap output -raw backend_hcl`
+resource_group_name  = "rg-akspoc-tfstate"
+storage_account_name = "stakspoctfxxxxxx"
+container_name       = "tfstate"
+key                  = "platform.tfstate"
+use_azuread_auth     = true
